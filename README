@@ -1,0 +1,178 @@
+# Media Monitoring Backend
+
+Backend service for a media monitoring platform: ingests, normalizes, searches, and aggregates article/social media mentions. Built as a technical assessment.
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/internal/mentions/bulk` | Bulk ingest mentions |
+| GET | `/mentions` | Search and filter mentions |
+| GET | `/mentions/stats?group_by=source` | Counts per source |
+| GET | `/mentions/stats?group_by=day` | Counts per day |
+| GET | `/health` | Health and DB connectivity check |
+
+**Stack:** Node.js, TypeScript, Express 5, PostgreSQL (`pg`), Zod, sanitize-html, Vitest.
+
+---
+
+## Running the Project
+
+Requires Node.js 20+, pnpm, and PostgreSQL 14+.
+
+```bash
+pnpm install
+cp .env.example .env                                    # then set DATABASE_URL
+createdb technical
+psql -d technical -f migrations/001_create_mentions.sql
+pnpm dev                                                # http://localhost:3000
+```
+
+Verify:
+
+```bash
+curl http://localhost:3000/health
+# {"status":"ok","database":"connected"}
+```
+
+Other scripts: `pnpm build` + `pnpm start` for production, `pnpm test` for tests.
+
+`DATABASE_URL` is required — the app throws on startup without it. `PORT` defaults to `3000`.
+
+---
+
+## API
+
+### POST /internal/mentions/bulk
+
+Body is a JSON **array**. Every field must be present; nullable ones accept `null` but cannot be omitted.
+
+```bash
+curl -X POST http://localhost:3000/internal/mentions/bulk \
+  -H "Content-Type: application/json" \
+  -d '[{
+    "external_id": "abc-123",
+    "source": "The Star",
+    "title": "<h1>Company X launches new product</h1>",
+    "content": "<p>Company X <strong>announced</strong> today...</p>",
+    "url": "https://www.thestar.com.my/news/abc-123/",
+    "author": "Jane Doe",
+    "published_at": "2026-08-15T09:00:00Z",
+    "engagement": "1,204"
+  }]'
+
+# 200 → {"message":"Mentions ingested successfully","processed":1}
+```
+
+`external_id` and `source` are non-empty strings, `content` a string; `title`, `url`, `author` are `string|null`; `published_at` is `string|number|null`; `engagement` is `number|string|null`.
+
+`processed` counts items accepted from the request, not rows written — duplicates count as processed. The batch runs in one transaction, so a failure rolls back the whole payload.
+
+`400` on schema violation (`{message, errors}` with Zod issues), `500` on failure.
+
+### GET /mentions
+
+| Param | Default | Notes |
+|---|---|---|
+| `q` | — | Case-insensitive substring match on `title` or `content` |
+| `source` | — | Normalized before matching, so `The Star` = `the star` = `thestar` |
+| `from` | — | `YYYY-MM-DD`, inclusive, UTC |
+| `to` | — | `YYYY-MM-DD`, inclusive — the whole named day is included |
+| `page` | `1` | Integer ≥ 1 |
+| `limit` | `20` | Integer 1–100 |
+
+```bash
+curl "http://localhost:3000/mentions?q=product&source=The%20Star&from=2026-08-01&to=2026-08-15"
+```
+
+```json
+{
+  "data": [
+    {
+      "id": 1,
+      "external_id": "abc-123",
+      "source": "The Star",
+      "source_normalized": "thestar",
+      "title": "Company X launches new product",
+      "content": "Company X announced today...",
+      "url": "https://www.thestar.com.my/news/abc-123/",
+      "normalized_url": "https://www.thestar.com.my/news/abc-123",
+      "author": "Jane Doe",
+      "published_at": "2026-08-15T09:00:00.000Z",
+      "engagement": 1204,
+      "created_at": "2026-08-18T06:00:00.000Z",
+      "updated_at": "2026-08-18T06:00:00.000Z"
+    }
+  ],
+  "pagination": { "page": 1, "limit": 20, "total": 1, "totalPages": 1 }
+}
+```
+
+Filters combine with AND; ordered by `published_at DESC NULLS LAST, id DESC`. Supplying `from` or `to` excludes rows with a null `published_at`. `400` on a bad `page`, `limit`, or unparseable date.
+
+### GET /mentions/stats
+
+`group_by` is required and must be `source` or `day`, otherwise `400`.
+
+```json
+// ?group_by=source — count DESC, then source ASC
+{ "group_by": "source", "data": [{ "source": "thestar", "count": 42 }] }
+
+// ?group_by=day — chronological, rows with null published_at excluded
+{ "group_by": "day", "data": [{ "day": "2026-08-14", "count": 9 }] }
+```
+
+---
+
+## Normalization
+
+Applied to every mention on ingest. Originals are kept alongside the normalized values (`source`/`source_normalized`, `url`/`normalized_url`).
+
+| Field | Rule | Example |
+|---|---|---|
+| Source | Trim, lowercase, strip all whitespace | `"The Star"` → `thestar` |
+| Title, content | Strip all HTML, collapse whitespace, trim. Empty title → `null` | `"<p>Hello <b>World</b></p>"` → `"Hello World"` |
+| URL | Lowercase protocol + host, strip trailing slashes. Unparseable → lowercased fallback | `"https://Example.COM/a/"` → `https://example.com/a` |
+| Engagement | Non-negative integer; strips separators, truncates decimals, clamps negatives, unparseable → `0` | `"1,204"` → `1204` |
+| Published date | Unix seconds (number or digit string), `DD/MM/YYYY`, or ISO 8601. Invalid → `null` | `"15/08/2026"` → UTC midnight |
+
+A null `published_at` is still stored and still searchable by keyword and source — it is only excluded from date filters and the `group_by=day` chart.
+
+## Deduplication
+
+Re-sending the same batch never creates duplicate rows. Two identities are enforced:
+
+1. **`normalized_url`** — checked before insert; a match means the mention is treated as already present and skipped. Catches the same article arriving with a different host casing, a trailing slash, or a different `external_id`. A partial unique index backs this at the DB level, and a unique violation on it is caught rather than thrown.
+2. **`external_id` + `source_normalized`** — for mentions without a URL, e.g. social posts. Unique-constrained, and the insert uses `ON CONFLICT ... DO UPDATE`, so re-ingesting refreshes the row in place.
+
+Because the URL check runs first, a re-ingested mention whose `normalized_url` already exists is skipped rather than updated. Covered by `tests/mention.service.test.ts`.
+
+---
+
+## Structure
+
+```
+app.ts                  Express app, JSON parsing, /health, routes
+server.ts               HTTP listener
+db.ts                   PostgreSQL pool
+routes/                 Endpoint → controller mapping
+controllers/            Request parsing, query validation, status codes
+services/               Normalization, transactional ingest, search/stats logic
+repositories/           SQL: upsert, search, aggregations
+validators/             Zod schema for the bulk body
+utils/                  normalize.ts (source, URL, text, engagement), date.ts
+types/                  BulkMentionInput, NormalizedMention
+migrations/             001_create_mentions.sql — table, constraints, indexes
+tests/                  normalize.test.ts (pure), *.service/stats.test.ts (need a DB)
+```
+
+Controllers own HTTP, services own business rules and never touch `req`/`res`, repositories own SQL, utils are pure and testable without a database.
+
+The `mentions` table indexes `source_normalized`, `published_at`, and `external_id`, plus unique constraints on (`external_id`, `source_normalized`) and on `normalized_url` where not null.
+
+---
+
+## Notes
+
+- Keyword search uses `ILIKE '%term%'` — fine at this scale, but a `tsvector` + GIN index would be the next step.
+- Ingest inserts row by row inside the transaction to keep per-row dedup readable; multi-row batching would cut latency on large payloads.
+- Dates are handled in UTC. `group_by=day` uses `DATE(published_at)`, which resolves against the DB session timezone.
+- `/internal/*` marks the bulk endpoint as service-to-service but is not authenticated.
